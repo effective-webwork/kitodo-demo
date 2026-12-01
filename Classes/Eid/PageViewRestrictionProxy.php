@@ -14,6 +14,7 @@ namespace Kitodo\PresentationPackage\Eid;
 
 use Kitodo\Dlf\Common\AbstractDocument;
 use Kitodo\Dlf\Common\Helper;
+use Kitodo\Dlf\Common\MetsDocument;
 use Kitodo\Dlf\Common\StdOutStream;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
@@ -24,6 +25,7 @@ use TYPO3\CMS\Core\Context\Context;
 use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\CMS\Core\Http\JsonResponse;
+use TYPO3\CMS\Core\Http\NormalizedParams;
 use TYPO3\CMS\Core\Http\RequestFactory;
 use TYPO3\CMS\Core\Http\Response;
 use TYPO3\CMS\Core\TypoScript\AST\Node\RootNode;
@@ -40,15 +42,22 @@ use TYPO3\CMS\Frontend\Authentication\FrontendUserAuthentication;
  * {@see \Kitodo\Dlf\Eid\PageViewProxy}, but additionally checks whether the
  * requested file may be delivered to the current frontend user:
  *
+ * - Only URLs which are literally referenced by the METS file of the document
+ *   are delivered, everything else is rejected.
  * - The page (physical structure element) or one of the logical structure
- *   elements it belongs to may be marked as "restricted" in the METS file.
+ *   elements it belongs to may be marked as "restricted" in the METS file. A
+ *   restriction of a logical element is inherited by all its descendants, a
+ *   restricted toplevel element restricts the whole document.
+ * - Files of the physical sequence itself (e.g. the PDF of the whole document)
+ *   are restricted as soon as anything in the document is restricted.
  * - Restricted files are only delivered to logged in frontend users which are
  *   either member of the administrator group ({@see self::ADMIN_GROUP}) or of
- *   the group configured for the document ({@see self::RESTRICTION_GROUP_METADATA_INDEX}).
+ *   the group configured for the document (`mods:accessGroup`, see {@see self::getDocumentRestrictionGroup()}),
+ *   with `Cache-Control: private, no-store`.
  * - Otherwise a placeholder image ({@see self::PLACEHOLDER_URL}) is delivered
- *   with `Cache-Control: no-store`.
+ *   with `Cache-Control: private, no-store`.
  * - Internal fulltext requests (`ftxt_token=internal_request` together with
- *   `use=FULLTEXT`) bypass the restriction check.
+ *   `use=FULLTEXT`, coming from the server itself) bypass the restriction check.
  *
  * Supported query parameters:
  * - `url` (mandatory): The URL to be proxied
@@ -75,6 +84,16 @@ use TYPO3\CMS\Frontend\Authentication\FrontendUserAuthentication;
 class PageViewRestrictionProxy implements LoggerAwareInterface
 {
     use LoggerAwareTrait;
+
+    /**
+     * Marker sent in the X-Dlf-Proxy response header.
+     *
+     * Bump this whenever you want to verify on a target system that the
+     * deployed code is really the one being executed.
+     *
+     * @var string
+     */
+    protected const BUILD_MARKER = '2026-12-01a';
 
     /**
      * Value of the METS access condition marking a restricted file.
@@ -156,30 +175,6 @@ class PageViewRestrictionProxy implements LoggerAwareInterface
     ];
 
     /**
-     * XPath (namespace agnostic) which is evaluated on a metadata section to
-     * determine the restriction of a file or structure element.
-     *
-     * @var string
-     */
-    protected const RESTRICTION_XPATH = './/*[local-name()="accessCondition"]';
-
-    /**
-     * Index name of the metadata field holding the frontend user group which
-     * may access the restricted files of a document.
-     *
-     * @var string
-     */
-    protected const RESTRICTION_GROUP_METADATA_INDEX = 'restriction_group';
-
-    /**
-     * Fallback XPath (namespace agnostic) for the frontend user group which may
-     * access the restricted files of a document.
-     *
-     * @var string
-     */
-    protected const RESTRICTION_GROUP_XPATH = './/*[local-name()="accessCondition"]/@displayLabel';
-
-    /**
      * @access protected
      * @var RequestFactory
      */
@@ -190,6 +185,15 @@ class PageViewRestrictionProxy implements LoggerAwareInterface
      * @var mixed[]
      */
     protected array $extConf;
+
+    /**
+     * IDs of the restricted logical structure elements of the requested
+     * document, see {@see self::getRestrictedLogicalIds()}.
+     *
+     * @access protected
+     * @var ?string[]
+     */
+    protected ?array $restrictedLogicalIds = null;
 
     /**
      * Constructs the instance
@@ -301,6 +305,11 @@ class PageViewRestrictionProxy implements LoggerAwareInterface
      * Return a response that is derived from $response and contains CORS
      * headers to be sent to the client.
      *
+     * Every response of this script passes through here, so the X-Dlf-Proxy
+     * header is a reliable way to tell whether a response was produced by this
+     * class at all - as opposed to an outdated eID registration, a stale
+     * OPcache or an HTTP cache in front of the site.
+     *
      * @access protected
      *
      * @param ResponseInterface $response
@@ -318,7 +327,8 @@ class PageViewRestrictionProxy implements LoggerAwareInterface
         return $response
             ->withHeader('Access-Control-Allow-Methods', 'GET, OPTIONS, HEAD')
             ->withHeader('Access-Control-Allow-Origin', $origin)
-            ->withHeader('Access-Control-Max-Age', '86400');
+            ->withHeader('Access-Control-Max-Age', '86400')
+            ->withHeader('X-Dlf-Proxy', 'presentation_package/' . self::BUILD_MARKER);
     }
 
     /**
@@ -416,8 +426,8 @@ class PageViewRestrictionProxy implements LoggerAwareInterface
             'Last-Modified',
         ]);
 
-        if (!$access['allowed']) {
-            $clientResponse = $clientResponse->withHeader('Cache-Control', 'no-store');
+        if (!$access['allowed'] || $access['restricted']) {
+            $clientResponse = $clientResponse->withHeader('Cache-Control', 'private, no-store');
         }
 
         return $this->withCorsResponseHeaders($clientResponse, $request);
@@ -483,9 +493,10 @@ class PageViewRestrictionProxy implements LoggerAwareInterface
             'Last-Modified',
         ]);
 
-        // Never cache the placeholder in place of the requested file.
-        if (!$access['allowed']) {
-            $clientResponse = $clientResponse->withHeader('Cache-Control', 'no-store');
+        // Never cache the placeholder in place of the requested file, nor a
+        // restricted file in a shared cache.
+        if (!$access['allowed'] || $access['restricted']) {
+            $clientResponse = $clientResponse->withHeader('Cache-Control', 'private, no-store');
         }
 
         return $this->withCorsResponseHeaders($clientResponse, $request);
@@ -527,10 +538,21 @@ class PageViewRestrictionProxy implements LoggerAwareInterface
      * @param string $url The requested URL
      * @param FrontendUserAuthentication $frontendUser
      *
-     * @return array{allowed: bool, response: ?ResponseInterface} If `response`
-     *         is set, it has to be returned instead of any content. Otherwise
-     *         `allowed` determines whether the file itself or the placeholder
-     *         is delivered.
+     * Everything that cannot be verified is denied: a URL which is not
+     * referenced by the METS file of the document is rejected, and if the
+     * document cannot be determined the placeholder is delivered.
+     *
+     * @access protected
+     *
+     * @param ServerRequestInterface $request
+     * @param string $url The requested URL
+     * @param FrontendUserAuthentication $frontendUser
+     *
+     * @return array{allowed: bool, restricted: bool, response: ?ResponseInterface}
+     *         If `response` is set, it has to be returned instead of any
+     *         content. Otherwise `allowed` determines whether the file itself
+     *         or the placeholder is delivered, and `restricted` whether the
+     *         delivered file is a restricted one.
      */
     protected function checkAccess(
         ServerRequestInterface $request,
@@ -538,6 +560,13 @@ class PageViewRestrictionProxy implements LoggerAwareInterface
         FrontendUserAuthentication $frontendUser
     ): array
     {
+        $denied = ['allowed' => false, 'restricted' => false, 'response' => null];
+
+        if (!$this->isWhitelistedUrl($url)) {
+            $denied['response'] = new JsonResponse(['message' => 'The URL is not allowed to be proxied.'], 403);
+            return $denied;
+        }
+
         $queryParams = $request->getQueryParams();
 
         // The file group of the requested file, `use` takes precedence over the
@@ -547,71 +576,101 @@ class PageViewRestrictionProxy implements LoggerAwareInterface
             $useGroup = 'THUMBS';
         }
 
-        $ftxtToken = (string) ($queryParams['ftxt_token'] ?? '');
-        $isInternalFulltextRequest = ($ftxtToken === self::INTERNAL_REQUEST_TOKEN && $useGroup === self::FULLTEXT_USE_GROUP);
-
         $docId = (int) ($queryParams['id'] ?? 0);
         $recordId = $this->getRecordIdFromUrl($url, $useGroup);
 
         if ($docId === 0 && $recordId === '') {
             // Missing document identifier, return placeholder.
-            return ['allowed' => false, 'response' => null];
+            return $denied;
         }
 
         $document = $this->getDocument($docId, $recordId);
         if ($document === null) {
             $this->logger->error('Failed to load document with UID "' . $docId . '" / record ID "' . $recordId . '"');
-            return ['allowed' => false, 'response' => null];
+            return $denied;
         }
 
-        $restriction = '';
-        $restrictionStructElement = '';
-        $restrictionGroup = '';
-
-        // Determine the physical page the requested file belongs to.
+        // Determine the physical structure element the requested file belongs
+        // to. Only URLs which are literally referenced by the METS file of this
+        // very document are delivered: a modified URL (e.g. another IIIF size)
+        // or an `id` of another document would otherwise bypass the check.
         $page = $this->getPageFromFileLocation($document, $url);
+        if ($page === null) {
+            $this->logger->warning('URL "' . $url . '" is not referenced by document with UID "' . $docId . '" / record ID "' . $recordId . '"');
+            $denied['response'] = new JsonResponse(['error' => 'Image or page not valid'], 403);
+            return $denied;
+        }
 
-        // Page 0 is the physical sequence itself (i.e. the thumbnail of the
-        // document); those files as well as internal fulltext requests are
-        // never restricted.
-        if ($page > 0 && !$isInternalFulltextRequest) {
-            $pageId = $document->physicalStructure[$page];
-            $physicalStructureInfo = $document->physicalStructureInfo[$pageId] ?? [];
+        $pageId = $document->physicalStructure[$page];
+        $physicalStructureInfo = $document->physicalStructureInfo[$pageId] ?? [];
 
-            $restriction = $this->getRestriction($document, (string) ($physicalStructureInfo['dmdId'] ?? ''));
-            $restrictionGroup = $this->getDocumentRestrictionGroup($document);
-            $restrictionStructElement = $this->getStructureRestriction($document, $pageId);
-
-            // Check that the requested URL is really referenced by the METS file
-            // for the given file group (prevents manipulated URLs).
-            $fileId = $physicalStructureInfo['files'][$useGroup] ?? '';
-            if ($useGroup !== '' && $fileId !== '') {
-                $fileLocationFromMets = $document->getFileLocation($fileId);
-                if (!$this->isValidFileLocation($fileLocationFromMets, $url)) {
-                    // error / manipulation
-                    return [
-                        'allowed' => false,
-                        'response' => new JsonResponse(['error' => 'Image or page not valid'], 403)
-                    ];
-                }
+        // Check that the requested URL is really referenced by the METS file
+        // for the given file group (prevents manipulated URLs).
+        $fileId = $physicalStructureInfo['files'][$useGroup] ?? '';
+        if ($useGroup !== '' && $fileId !== '') {
+            if (!$this->isValidFileLocation($document->getFileLocation($fileId), $url)) {
+                $denied['response'] = new JsonResponse(['error' => 'Image or page not valid'], 403);
+                return $denied;
             }
         }
 
-        $isRestricted = ($restriction === self::RESTRICTED || $restrictionStructElement === self::RESTRICTED);
+        // Page 0 is the physical sequence itself, its files (e.g. the PDF of the
+        // whole document) contain every page and are therefore restricted as
+        // soon as anything in the document is.
+        $isRestricted = $page === 0
+            ? $this->isDocumentPartlyRestricted($document)
+            : $this->isPageRestricted($document, $pageId);
 
-        if ($isRestricted && !$isInternalFulltextRequest && !$this->isUserAllowed($frontendUser, $restrictionGroup)) {
+        if (!$isRestricted || $this->isInternalFulltextRequest($request, $url, $useGroup)) {
+            return ['allowed' => true, 'restricted' => $isRestricted, 'response' => null];
+        }
+
+        if (!$this->isUserAllowed($frontendUser, $this->getDocumentRestrictionGroup($document))) {
             // Restricted file and insufficient permissions, return placeholder.
-            return ['allowed' => false, 'response' => null];
+            return $denied;
         }
 
-        if (!$this->isWhitelistedUrl($url)) {
-            return [
-                'allowed' => false,
-                'response' => new JsonResponse(['message' => 'The URL is not allowed to be proxied.'], 403)
-            ];
+        return ['allowed' => true, 'restricted' => true, 'response' => null];
+    }
+
+    /**
+     * Check if the request is an internal (server side) fulltext request,
+     * which bypasses the restriction check.
+     *
+     * The token alone is no protection as it is part of the source code, so
+     * the request additionally has to come from the server itself and must
+     * target the fulltext server.
+     *
+     * @access protected
+     *
+     * @param ServerRequestInterface $request
+     * @param string $url The requested URL
+     * @param string $useGroup The file group of the requested file
+     *
+     * @return bool
+     */
+    protected function isInternalFulltextRequest(
+        ServerRequestInterface $request,
+        string $url,
+        string $useGroup
+    ): bool
+    {
+        if (
+            ($request->getQueryParams()['ftxt_token'] ?? '') !== self::INTERNAL_REQUEST_TOKEN
+            || $useGroup !== self::FULLTEXT_USE_GROUP
+            || !str_starts_with($url, self::FULLTEXT_SERVER_PREFIX)
+        ) {
+            return false;
         }
 
-        return ['allowed' => true, 'response' => null];
+        $normalizedParams = $request->getAttribute('normalizedParams');
+        $remoteAddress = $normalizedParams instanceof NormalizedParams
+            ? $normalizedParams->getRemoteAddress()
+            : (string) ($request->getServerParams()['REMOTE_ADDR'] ?? '');
+        $serverAddress = (string) ($request->getServerParams()['SERVER_ADDR'] ?? '');
+
+        return in_array($remoteAddress, ['127.0.0.1', '::1'], true)
+            || ($serverAddress !== '' && $remoteAddress === $serverAddress);
     }
 
     /**
@@ -738,16 +797,12 @@ class PageViewRestrictionProxy implements LoggerAwareInterface
      * @param AbstractDocument $document
      * @param string $url The requested URL
      *
-     * @return int The page number or 0 if the file could not be found
+     * @return ?int The page number, 0 for files of the physical sequence itself
+     *         or null if the file is not referenced by the document at all
      */
-    protected function getPageFromFileLocation(AbstractDocument $document, string $url): int
+    protected function getPageFromFileLocation(AbstractDocument $document, string $url): ?int
     {
         foreach ($document->physicalStructure as $page => $pageId) {
-            if ($page === 0) {
-                // The first entry is the physical sequence itself.
-                continue;
-            }
-
             foreach ($document->physicalStructureInfo[$pageId]['files'] ?? [] as $fileId) {
                 if ($this->isValidFileLocation($document->getFileLocation($fileId), $url)) {
                     return (int) $page;
@@ -755,13 +810,122 @@ class PageViewRestrictionProxy implements LoggerAwareInterface
             }
         }
 
-        return 0;
+        return null;
+    }
+
+    /**
+     * Check if the given page is restricted, either by itself or by one of the
+     * logical structure elements it belongs to.
+     *
+     * @access protected
+     *
+     * @param AbstractDocument $document
+     * @param string $pageId ID of the physical structure element
+     *
+     * @return bool
+     */
+    protected function isPageRestricted(AbstractDocument $document, string $pageId): bool
+    {
+        $dmdId = (string) ($document->physicalStructureInfo[$pageId]['dmdId'] ?? '');
+        if ($this->getRestriction($document, $dmdId) === self::RESTRICTED) {
+            return true;
+        }
+
+        $restrictedLogicalIds = $this->getRestrictedLogicalIds($document);
+
+        // A restricted toplevel element restricts every page, even those
+        // without a structure link to it.
+        if (in_array($document->getToplevelId(), $restrictedLogicalIds, true)) {
+            return true;
+        }
+
+        $sections = $document->smLinks['p2l'][$pageId] ?? [];
+
+        return array_intersect($sections, $restrictedLogicalIds) !== [];
+    }
+
+    /**
+     * Check if anything in the document is restricted.
+     *
+     * @access protected
+     *
+     * @param AbstractDocument $document
+     *
+     * @return bool
+     */
+    protected function isDocumentPartlyRestricted(AbstractDocument $document): bool
+    {
+        if ($this->getRestrictedLogicalIds($document) !== []) {
+            return true;
+        }
+
+        foreach ($document->physicalStructureInfo as $physicalStructureInfo) {
+            if ($this->getRestriction($document, (string) ($physicalStructureInfo['dmdId'] ?? '')) === self::RESTRICTED) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Get the IDs of all restricted logical structure elements.
+     *
+     * A restriction is inherited by all descendants of an element, so a page
+     * linked only to a subchapter of a restricted chapter is restricted, too.
+     *
+     * @access protected
+     *
+     * @param AbstractDocument $document
+     *
+     * @return string[]
+     */
+    protected function getRestrictedLogicalIds(AbstractDocument $document): array
+    {
+        if ($this->restrictedLogicalIds === null) {
+            $this->restrictedLogicalIds = [];
+            $this->collectRestrictedLogicalIds($document, $document->tableOfContents, false);
+        }
+
+        return $this->restrictedLogicalIds;
+    }
+
+    /**
+     * Walk the table of contents and collect all restricted elements.
+     *
+     * @access protected
+     *
+     * @param AbstractDocument $document
+     * @param mixed[] $elements Logical structure elements of one level
+     * @param bool $parentRestricted Whether an ancestor is restricted
+     *
+     * @return void
+     */
+    protected function collectRestrictedLogicalIds(
+        AbstractDocument $document,
+        array $elements,
+        bool $parentRestricted
+    ): void
+    {
+        foreach ($elements as $element) {
+            $isRestricted = $parentRestricted
+                || $this->getRestriction($document, (string) ($element['dmdId'] ?? '')) === self::RESTRICTED;
+
+            if ($isRestricted && !empty($element['id'])) {
+                $this->restrictedLogicalIds[] = (string) $element['id'];
+            }
+
+            $this->collectRestrictedLogicalIds($document, $element['children'] ?? [], $isRestricted);
+        }
     }
 
     /**
      * Get the restriction of the metadata section(s) with the given ID(s).
      *
-     * This replaces the former `Document::getFileRestriction()`.
+     * Delegates to {@see MetsDocument::getFileRestriction()}, which reads the
+     * custom `mods:accessRestriction` element written by the export.
+     * `mods:accessCondition` must not be used: its "Restricted Access" is set
+     * on the toplevel element of partly restricted documents, too.
      *
      * @access protected
      *
@@ -772,45 +936,24 @@ class PageViewRestrictionProxy implements LoggerAwareInterface
      */
     protected function getRestriction(AbstractDocument $document, string $dmdIds): string
     {
-        foreach ($this->getMdSecValues($document, $dmdIds, self::RESTRICTION_XPATH) as $value) {
-            if (strtolower($value) === self::RESTRICTED) {
-                return self::RESTRICTED;
-            }
+        // Only METS documents carry restrictions.
+        if (!$document instanceof MetsDocument || trim($dmdIds) === '') {
+            return '';
         }
 
-        return '';
-    }
-
-    /**
-     * Check if one of the logical structure elements the given page belongs to
-     * is restricted.
-     *
-     * @access protected
-     *
-     * @param AbstractDocument $document
-     * @param string $pageId ID of the physical structure element
-     *
-     * @return string The restriction, e.g. "restricted", or an empty string
-     */
-    protected function getStructureRestriction(AbstractDocument $document, string $pageId): string
-    {
-        $sections = $document->smLinks['p2l'][$pageId] ?? [];
-
-        foreach ($sections as $logicalStructId) {
-            $logicalStructure = $document->getLogicalStructure($logicalStructId);
-            if ($this->getRestriction($document, (string) ($logicalStructure['dmdId'] ?? '')) === self::RESTRICTED) {
-                return self::RESTRICTED;
-            }
-        }
-
-        return '';
+        return strtolower($document->getFileRestriction($dmdIds)) === self::RESTRICTED
+            ? self::RESTRICTED
+            : '';
     }
 
     /**
      * Get the title of the frontend user group which may access the restricted
      * files of the document.
      *
-     * This replaces the former `Document::getDocumentRestrictionGroup()`.
+     * Delegates to {@see MetsDocument::getDocumentRestrictionGroup()}, which
+     * reads the custom `mods:accessGroup` element of the toplevel structure
+     * element. The group is not part of the toplevel metadata, as it is not
+     * configured as a metadata field.
      *
      * @access protected
      *
@@ -820,63 +963,11 @@ class PageViewRestrictionProxy implements LoggerAwareInterface
      */
     protected function getDocumentRestrictionGroup(AbstractDocument $document): string
     {
-        $toplevelMetadata = $document->getToplevelMetadata();
-        $restrictionGroup = $toplevelMetadata[self::RESTRICTION_GROUP_METADATA_INDEX][0] ?? '';
-
-        if (!empty($restrictionGroup)) {
-            return (string) $restrictionGroup;
+        if (!$document instanceof MetsDocument) {
+            return '';
         }
 
-        // Fall back to the metadata section of the toplevel structure element.
-        $toplevelId = $document->getToplevelId();
-        $dmdIds = (string) ($document->getLogicalStructure($toplevelId)['dmdId'] ?? '');
-
-        foreach ($this->getMdSecValues($document, $dmdIds, self::RESTRICTION_GROUP_XPATH) as $value) {
-            if ($value !== '') {
-                return $value;
-            }
-        }
-
-        return '';
-    }
-
-    /**
-     * Evaluate an XPath on the metadata sections with the given ID(s).
-     *
-     * @access protected
-     *
-     * @param AbstractDocument $document
-     * @param string $dmdIds Space separated list of metadata section IDs
-     * @param string $xpath The XPath to evaluate
-     *
-     * @return string[] The trimmed values of all matching nodes
-     */
-    protected function getMdSecValues(AbstractDocument $document, string $dmdIds, string $xpath): array
-    {
-        if (empty($dmdIds)) {
-            return [];
-        }
-
-        $mdSec = $document->mdSec ?? [];
-        $values = [];
-
-        foreach (explode(' ', $dmdIds) as $dmdId) {
-            $xml = $mdSec[$dmdId]['xml'] ?? null;
-            if (!$xml instanceof \SimpleXMLElement) {
-                continue;
-            }
-
-            $nodes = $xml->xpath($xpath);
-            if (empty($nodes)) {
-                continue;
-            }
-
-            foreach ($nodes as $node) {
-                $values[] = trim((string) $node);
-            }
-        }
-
-        return $values;
+        return $document->getDocumentRestrictionGroup();
     }
 
     /**
@@ -923,12 +1014,8 @@ class PageViewRestrictionProxy implements LoggerAwareInterface
             return true;
         }
 
-        foreach (explode('&', $metsUrl) as $parameter) {
-            if (urldecode(str_replace('url=', '', $parameter)) === $url) {
-                return true;
-            }
-        }
+        parse_str((string) parse_url($metsUrl, PHP_URL_QUERY), $parameters);
 
-        return false;
+        return ($parameters['url'] ?? null) === $url;
     }
 }
