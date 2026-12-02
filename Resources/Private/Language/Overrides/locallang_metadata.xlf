@@ -5,8 +5,8 @@
 			<generator>LFEditor</generator>
 		</header>
 		<body>
-			<trans-unit id="metadata.viewer" approved="yes">
-				<source><![CDATA[Viewer]]></source>
+			<trans-unit id="metadata.viewers" approved="yes">
+				<source><![CDATA[Viewers]]></source>
 			</trans-unit>
 			<trans-unit id="metadata.ppns" approved="yes">
 				<source><![CDATA[PPNs]]></source>

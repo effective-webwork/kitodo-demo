@@ -5,9 +5,9 @@
 			<generator>LFEditor</generator>
 		</header>
 		<body>
-			<trans-unit id="metadata.viewer" approved="yes">
-				<source><![CDATA[viewer]]></source>
-				<target><![CDATA[Viewer]]></target>
+			<trans-unit id="metadata.viewers" approved="yes">
+				<source><![CDATA[viewers]]></source>
+				<target><![CDATA[Viewers]]></target>
 			</trans-unit>
 			<trans-unit id="metadata.record_id" approved="yes">
 				<source><![CDATA[record_id]]></source>
@@ -169,8 +169,8 @@
 				<source><![CDATA[page-purl]]></source>
 				<target><![CDATA[PURL Einzelseite]]></target>
 			</trans-unit>
-			<trans-unit id="metadata.DFGviewer" approved="yes">
-				<source><![CDATA[DFGviewer]]></source>
+			<trans-unit id="metadata.dfgviewer" approved="yes">
+				<source><![CDATA[dfgviewer]]></source>
 				<target><![CDATA[DFG Viewer]]></target>
 			</trans-unit>
 			<trans-unit id="metadata.tifyviewer" approved="yes">
