@@ -70,7 +70,7 @@
 
 <f:if condition="{wrappedValues}">
     <kitodo:stdWrap wrap="{metadataWrap.all}" data="{metaSectionConfigObject}">
-        <kitodo:stdWrap wrap="{metadataWrap.key}" data="{metaSectionConfigObject}"><f:translate key="LLL:EXT:dlf/Resources/Private/Language/locallang_metadata.xlf:metadata.{configObject.indexName}" default="{configObject.label}" />:</kitodo:stdWrap>
+        <kitodo:stdWrap wrap="{metadataWrap.key}" data="{metaSectionConfigObject}"><f:translate key="LLL:EXT:dlf/Resources/Private/Language/locallang_metadata.xlf:metadata.{configObject.label}" default="{configObject.label}" />:</kitodo:stdWrap>
         {wrappedValues -> f:format.raw()}
     </kitodo:stdWrap>
 </f:if>
